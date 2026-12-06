@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.2.2](https://github.com/TurtleOld/task_manager/compare/v2.2.1...v2.2.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* создавать следующий экземпляр повтора после завершения задачи ([#194](https://github.com/TurtleOld/task_manager/issues/194)) ([4ba65c3](https://github.com/TurtleOld/task_manager/commit/4ba65c33248ee442b3139117ff85a420de901e8a))
+* сохранять создателя повторяющихся задач ([#192](https://github.com/TurtleOld/task_manager/issues/192)) ([70ccb5f](https://github.com/TurtleOld/task_manager/commit/70ccb5f7c39e3ffc22e6de35f0b8573090904bc3))
+
 ## [2.2.1](https://github.com/TurtleOld/task_manager/compare/v2.2.0...v2.2.1) (2026-11-07)
 
 
