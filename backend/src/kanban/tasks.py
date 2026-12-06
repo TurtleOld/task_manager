@@ -162,6 +162,7 @@ def generate_recurring_cards() -> None:
     rule_ids = list(
         RecurrenceRule.objects.filter(
             next_due__isnull=False,
+            card__deadline__isnull=False,
             card__completed_at__isnull=False,
             card__archived_at__isnull=True,
             card__column__archived_at__isnull=True,
@@ -196,7 +197,8 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
 
         card = rule.card
         if (
-            card.completed_at is None
+            card.deadline is None
+            or card.completed_at is None
             or card.archived_at is not None
             or card.column.archived_at is not None
             or card.board.archived_at is not None
@@ -218,9 +220,8 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
         # Derive the next deadline from the completed card's own deadline so
         # edits to its date/time carry forward to the next instance, and step
         # past `now` if the card was closed more than one interval late.
-        base = card.deadline or rule.next_due
         copy_deadline = _calculate_future_recurrence_due(
-            base=base,
+            base=card.deadline,
             now=now,
             freq=rule.freq,
             interval=rule.interval,
@@ -239,7 +240,7 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
             assignee=card.assignee,
             title=card.title,
             description=card.description,
-            deadline=copy_deadline if card.deadline else None,
+            deadline=copy_deadline,
             priority=card.priority,
             parent_recurrence=rule,
         )

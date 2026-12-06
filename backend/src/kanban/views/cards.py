@@ -382,13 +382,18 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
             self._broadcast_card_with_parent(card, "card.updated")
             return Response(status=status.HTTP_204_NO_CONTENT)
 
+        if card.deadline is None:
+            return Response(
+                {"detail": "Чтобы включить повтор, сначала задайте срок задачи."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         rule = getattr(card, "recurrence_rule", None)
         serializer = RecurrenceRuleSerializer(rule, data=request.data)
         serializer.is_valid(raise_exception=True)
         # Non-null next_due marks the rule as active; generation runs once the
-        # card is completed and uses card.deadline (falling back to next_due).
-        next_due = card.deadline or timezone.now()
-        saved = serializer.save(card=card, next_due=next_due)
+        # card is completed and derives the next deadline from card.deadline.
+        saved = serializer.save(card=card, next_due=card.deadline)
         self._broadcast_card_with_parent(card, "card.updated")
         return Response(RecurrenceRuleSerializer(saved).data)
 
@@ -555,6 +560,7 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
                 .prefetch_related(*CARD_PREFETCH_RELATED)
                 .get(pk=card.pk)
             )
+            serializer.instance = card
             card_data = CardSerializer(card).data
             transaction.on_commit(
                 lambda: broadcast_board_event(card.board_id, "card.created", {"card": card_data})
@@ -566,7 +572,9 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
         serializer.instance._activity_actor = actor
         with transaction.atomic():
             card = serializer.save()
-            if card.deadline is not None:
+            if card.deadline is None:
+                RecurrenceRule.objects.filter(card=card, next_due__isnull=False).delete()
+            else:
                 RecurrenceRule.objects.filter(
                     card=card,
                     next_due__isnull=False,
@@ -583,6 +591,7 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
                 .prefetch_related(*CARD_PREFETCH_RELATED)
                 .get(pk=card.pk)
             )
+            serializer.instance = card
             card_data = CardSerializer(card).data
             transaction.on_commit(
                 lambda: broadcast_board_event(card.board_id, "card.updated", {"card": card_data})

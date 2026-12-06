@@ -106,8 +106,9 @@ def test_recurrence_generation_locks_a_rule_whose_card_has_no_assignee(
     """`card__assignee` is nullable, so `select_related` gives a LEFT JOIN."""
 
     now = timezone.now()
+    card.deadline = now - timedelta(minutes=1)
     card.completed_at = now
-    card.save(update_fields=["completed_at"])
+    card.save(update_fields=["deadline", "completed_at"])
     assert card.assignee_id is None
     rule = RecurrenceRule.objects.create(
         card=card,
@@ -415,8 +416,9 @@ def test_recurrence_generation_skips_a_rearmed_rule_that_has_a_successor(card) -
     """The successor check runs under the rule's `FOR UPDATE` lock."""
 
     now = timezone.now()
+    card.deadline = now - timedelta(minutes=1)
     card.completed_at = now
-    card.save(update_fields=["completed_at"])
+    card.save(update_fields=["deadline", "completed_at"])
     rule = RecurrenceRule.objects.create(
         card=card,
         freq=RecurrenceFrequency.DAILY,

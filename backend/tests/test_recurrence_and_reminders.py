@@ -247,6 +247,62 @@ def test_recurrence_stops_when_next_occurrence_exceeds_until(column) -> None:
 
 
 @pytest.mark.django_db()
+def test_put_recurrence_requires_deadline(auth_client: APIClient, column) -> None:
+    card = Card.objects.create(column=column, title="No deadline")
+
+    response = auth_client.put(f"/api/v1/cards/{card.pk}/recurrence/", _RULE_PAYLOAD, format="json")
+
+    assert response.status_code == 400
+    assert not RecurrenceRule.objects.filter(card=card).exists()
+
+
+@pytest.mark.django_db()
+def test_clearing_deadline_removes_active_recurrence_rule(auth_client: APIClient, column) -> None:
+    now = timezone.now()
+    card = Card.objects.create(
+        column=column,
+        title="Has deadline",
+        deadline=now + timedelta(days=1),
+    )
+    RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=7,
+        next_due=card.deadline,
+    )
+
+    response = auth_client.patch(
+        f"/api/v1/cards/{card.pk}/",
+        data={"deadline": None},
+        format="json",
+    )
+
+    assert response.status_code == 200
+    assert response.json()["recurrence"] is None
+    assert not RecurrenceRule.objects.filter(card=card).exists()
+
+
+@pytest.mark.django_db()
+def test_generator_skips_completed_card_without_deadline(column) -> None:
+    now = timezone.now()
+    card = Card.objects.create(
+        column=column,
+        title="No deadline",
+        completed_at=now,
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=1,
+        next_due=now - timedelta(minutes=1),
+    )
+
+    generate_recurring_cards()
+
+    assert Card.objects.filter(parent_recurrence=rule).count() == 0
+
+
+@pytest.mark.django_db()
 def test_deadline_reminder_schedules_without_explicit_channel(
     auth_client: APIClient, regular_user, column, settings
 ) -> None:
