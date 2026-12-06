@@ -385,8 +385,8 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
         rule = getattr(card, "recurrence_rule", None)
         serializer = RecurrenceRuleSerializer(rule, data=request.data)
         serializer.is_valid(raise_exception=True)
-        # next_due = the current task's deadline (trigger fires when this deadline passes,
-        # and the generated copy gets deadline = next_due + interval — always in the future).
+        # Non-null next_due marks the rule as active; generation runs once the
+        # card is completed and uses card.deadline (falling back to next_due).
         next_due = card.deadline or timezone.now()
         saved = serializer.save(card=card, next_due=next_due)
         self._broadcast_card_with_parent(card, "card.updated")
@@ -566,6 +566,15 @@ class CardViewSet(viewsets.ModelViewSet[Card]):
         serializer.instance._activity_actor = actor
         with transaction.atomic():
             card = serializer.save()
+            if card.deadline is not None:
+                RecurrenceRule.objects.filter(
+                    card=card,
+                    next_due__isnull=False,
+                ).exclude(next_due=card.deadline).update(
+                    next_due=card.deadline,
+                    updated_at=timezone.now(),
+                    version=F("version") + 1,
+                )
             reschedule_enabled_reminders(card=card)
             create_or_extend_pending_card_update_event(card=card, actor=actor)
             card = (

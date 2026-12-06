@@ -51,16 +51,17 @@ def test_generated_recurring_card_receives_recurrence_and_source_stops(column) -
 def test_generation_held_while_instance_open(column) -> None:
     """No copy is created while the rule's own card is still open (not done)."""
     now = timezone.now()
+    deadline = now - timedelta(minutes=1)
     card = Card.objects.create(
         column=column,
         title="Recurring, still open",
-        deadline=now - timedelta(minutes=1),
+        deadline=deadline,
     )
     rule = RecurrenceRule.objects.create(
         card=card,
         freq=RecurrenceFrequency.DAILY,
         interval=1,
-        next_due=now - timedelta(minutes=1),
+        next_due=deadline,
     )
 
     generate_recurring_cards()
@@ -68,42 +69,181 @@ def test_generation_held_while_instance_open(column) -> None:
     assert Card.objects.filter(parent_recurrence=rule).count() == 0
     rule.refresh_from_db()
     assert rule.generated_count == 0
-    assert rule.next_due is not None
-    assert rule.next_due > now
+    assert rule.next_due == deadline
 
 
 @pytest.mark.django_db()
 def test_generation_resumes_after_completion(column) -> None:
-    """Completing the held instance lets the series generate its successor."""
+    """Completing an overdue instance generates the next occurrence on the next tick."""
     now = timezone.now()
+    deadline = now - timedelta(minutes=30)
     card = Card.objects.create(
         column=column,
-        title="Recurring, still open",
-        deadline=now - timedelta(minutes=1),
+        title="Recurring, closed after deadline",
+        deadline=deadline,
     )
     rule = RecurrenceRule.objects.create(
         card=card,
         freq=RecurrenceFrequency.DAILY,
-        interval=1,
-        next_due=now - timedelta(minutes=1),
+        interval=28,
+        next_due=deadline,
     )
 
-    generate_recurring_cards()  # held: card is open, no copy yet
+    generate_recurring_cards()
     assert Card.objects.filter(parent_recurrence=rule).count() == 0
 
     card.completed_at = timezone.now()
     card.save(update_fields=["completed_at"])
-    rule.refresh_from_db()
-    rule.next_due = timezone.now() - timedelta(minutes=1)
-    rule.save(update_fields=["next_due"])
 
     generate_recurring_cards()
 
     generated = Card.objects.get(parent_recurrence=rule)
+    assert generated.deadline == deadline + timedelta(days=28)
     generated_rule = RecurrenceRule.objects.get(card=generated)
+    assert generated_rule.next_due == generated.deadline
     rule.refresh_from_db()
     assert rule.generated_count == 1
-    assert generated_rule.next_due is not None
+    assert rule.next_due is None
+
+
+@pytest.mark.django_db()
+def test_early_completion_generates_next_from_original_deadline(column) -> None:
+    """Completing before deadline still generates the next copy at deadline + interval."""
+    now = timezone.now()
+    deadline = now + timedelta(days=2)
+    card = Card.objects.create(
+        column=column,
+        title="Closed early",
+        deadline=deadline,
+        completed_at=now,
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=28,
+        next_due=deadline,
+    )
+
+    generate_recurring_cards()
+
+    generated = Card.objects.get(parent_recurrence=rule)
+    assert generated.deadline == deadline + timedelta(days=28)
+    rule.refresh_from_db()
+    assert rule.next_due is None
+
+
+@pytest.mark.django_db()
+def test_very_late_completion_steps_to_future_preserving_time(column) -> None:
+    """Completing more than one interval late skips past slots while keeping time-of-day."""
+    now = timezone.now()
+    deadline = now - timedelta(days=35)
+    card = Card.objects.create(
+        column=column,
+        title="Closed very late",
+        deadline=deadline,
+        completed_at=now,
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=28,
+        next_due=deadline,
+    )
+
+    generate_recurring_cards()
+
+    generated = Card.objects.get(parent_recurrence=rule)
+    assert generated.deadline == deadline + timedelta(days=56)
+    assert generated.deadline > now
+
+
+@pytest.mark.django_db()
+def test_editing_card_deadline_carries_new_time_to_next_instance(
+    auth_client: APIClient, column
+) -> None:
+    now = timezone.now()
+    old_deadline = now - timedelta(hours=1)
+    new_deadline = old_deadline + timedelta(hours=2, minutes=15)
+    card = Card.objects.create(
+        column=column,
+        title="Time changed",
+        deadline=old_deadline,
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=28,
+        next_due=old_deadline,
+    )
+
+    response = auth_client.patch(
+        f"/api/v1/cards/{card.id}/",
+        data={"deadline": new_deadline.isoformat()},
+        format="json",
+    )
+    assert response.status_code == 200
+    rule.refresh_from_db()
+    assert rule.next_due == new_deadline
+
+    card.refresh_from_db()
+    card.completed_at = now
+    card.save(update_fields=["completed_at"])
+
+    generate_recurring_cards()
+
+    generated = Card.objects.get(parent_recurrence=rule)
+    assert generated.deadline == new_deadline + timedelta(days=28)
+
+
+@pytest.mark.django_db()
+def test_completed_card_with_previously_shifted_next_due_recovers(column) -> None:
+    """Cards stuck by the old next_due-shift bug generate the missed slot automatically."""
+    now = timezone.now()
+    deadline = now - timedelta(days=10)
+    card = Card.objects.create(
+        column=column,
+        title="Previously stuck",
+        deadline=deadline,
+        completed_at=deadline + timedelta(minutes=31),
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=28,
+        next_due=deadline + timedelta(days=28),
+    )
+
+    generate_recurring_cards()
+
+    generated = Card.objects.get(parent_recurrence=rule)
+    assert generated.deadline == deadline + timedelta(days=28)
+    rule.refresh_from_db()
+    assert rule.next_due is None
+
+
+@pytest.mark.django_db()
+def test_recurrence_stops_when_next_occurrence_exceeds_until(column) -> None:
+    now = timezone.now()
+    deadline = now - timedelta(minutes=5)
+    card = Card.objects.create(
+        column=column,
+        title="Ends soon",
+        deadline=deadline,
+        completed_at=now,
+    )
+    rule = RecurrenceRule.objects.create(
+        card=card,
+        freq=RecurrenceFrequency.DAILY,
+        interval=7,
+        until=(deadline + timedelta(days=3)).date(),
+        next_due=deadline,
+    )
+
+    generate_recurring_cards()
+
+    assert Card.objects.filter(parent_recurrence=rule).count() == 0
+    rule.refresh_from_db()
+    assert rule.next_due is None
 
 
 @pytest.mark.django_db()

@@ -54,6 +54,41 @@ def calculate_next_recurrence_due(
     return base + timezone.timedelta(days=interval)
 
 
+def _calculate_future_recurrence_due(
+    *,
+    base: datetime,
+    now: datetime,
+    freq: str,
+    interval: int = 1,
+    byweekday: list[int] | None = None,
+    byday: int | None = None,
+    bysetpos: int | None = None,
+) -> datetime:
+    """Advance from `base` by recurrence steps until strictly after `now`."""
+    effective_byday = byday or base.day
+    candidate = calculate_next_recurrence_due(
+        base=base,
+        freq=freq,
+        interval=interval,
+        byweekday=byweekday,
+        byday=effective_byday,
+        bysetpos=bysetpos,
+    )
+    while candidate <= now:
+        nxt = calculate_next_recurrence_due(
+            base=candidate,
+            freq=freq,
+            interval=interval,
+            byweekday=byweekday,
+            byday=effective_byday,
+            bysetpos=bysetpos,
+        )
+        if nxt <= candidate:
+            break
+        candidate = nxt
+    return candidate
+
+
 def _add_months(value: datetime, months: int, day: int) -> datetime:
     month_index = value.month - 1 + months
     year = value.year + month_index // 12
@@ -125,7 +160,13 @@ def generate_recurring_cards() -> None:
     # a concurrent run (overlapping maintenance ticks, two dispatchers) may
     # have already handled it by the time we get to it.
     rule_ids = list(
-        RecurrenceRule.objects.filter(next_due__isnull=False, next_due__lte=now)
+        RecurrenceRule.objects.filter(
+            next_due__isnull=False,
+            card__completed_at__isnull=False,
+            card__archived_at__isnull=True,
+            card__column__archived_at__isnull=True,
+            card__board__archived_at__isnull=True,
+        )
         .order_by("next_due", "id")
         .values_list("id", flat=True)
     )
@@ -149,23 +190,22 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
         # Locked by a concurrent run, or deleted since we listed it.
         if rule is None:
             return
-        # A concurrent run already advanced/cleared this rule.
-        if rule.next_due is None or rule.next_due > now:
+        # A concurrent run already cleared this rule.
+        if rule.next_due is None:
             return
 
         card = rule.card
         if (
-            card.archived_at is not None
+            card.completed_at is None
+            or card.archived_at is not None
             or card.column.archived_at is not None
             or card.board.archived_at is not None
         ):
             return
-        if rule.until is not None and rule.next_due.date() > rule.until:
-            return
         if rule.count is not None and rule.generated_count >= rule.count:
+            rule.next_due = None
+            rule.save(update_fields=["next_due", "updated_at", "version"])
             return
-
-        due = rule.next_due
 
         # A card that already has a successor is no longer the series' current
         # instance. Its rule was re-armed after the fact (e.g. a PUT on an old
@@ -175,33 +215,23 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
             rule.save(update_fields=["next_due", "updated_at", "version"])
             return
 
-        # At most one open instance (not completed, not archived) per recurrence
-        # series. The current instance's rule is the only one with a live
-        # `next_due`: generation moves it to the new copy's own rule and clears
-        # it here. Held silently: no card is created, no notification, no
-        # indicator; only the due date shifts so the check is cheap next time.
-        if card.completed_at is None and card.archived_at is None:
-            rule.next_due = calculate_next_recurrence_due(
-                base=due,
-                freq=rule.freq,
-                interval=rule.interval,
-                byweekday=rule.byweekday,
-                byday=rule.byday,
-                bysetpos=rule.bysetpos,
-            )
-            rule.save(update_fields=["next_due", "updated_at", "version"])
-            return
-
-        # The copy's deadline is the NEXT occurrence after the trigger time.
-        # This guarantees the generated task always starts with a future deadline.
-        copy_deadline = calculate_next_recurrence_due(
-            base=due,
+        # Derive the next deadline from the completed card's own deadline so
+        # edits to its date/time carry forward to the next instance, and step
+        # past `now` if the card was closed more than one interval late.
+        base = card.deadline or rule.next_due
+        copy_deadline = _calculate_future_recurrence_due(
+            base=base,
+            now=now,
             freq=rule.freq,
             interval=rule.interval,
             byweekday=rule.byweekday,
             byday=rule.byday,
             bysetpos=rule.bysetpos,
         )
+        if rule.until is not None and copy_deadline.date() > rule.until:
+            rule.next_due = None
+            rule.save(update_fields=["next_due", "updated_at", "version"])
+            return
         copy = Card.objects.create(
             board=card.board,
             column=card.column,
@@ -231,10 +261,7 @@ def _generate_recurring_card_for_rule(*, rule_id: int, now: datetime) -> None:
         )
 
         generated_count = rule.generated_count + 1
-        # The copy's recurrence triggers when its own deadline arrives (same pattern).
         copy_next_due: datetime | None = copy_deadline
-        if rule.until is not None and copy_deadline.date() > rule.until:
-            copy_next_due = None
         if rule.count is not None and generated_count >= rule.count:
             copy_next_due = None
 
